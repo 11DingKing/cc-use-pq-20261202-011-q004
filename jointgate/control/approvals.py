@@ -1,12 +1,12 @@
 """面向一次试用用途的申请、资源复核和独立安全批准。"""
 
 from ..values import choice, digest, flag, human, ident, integer, json_bytes, json_value, object_value, refuse
-from . import calendar, directory, limits
+from . import calendar, directory, gate, limits
 
 
 def request(db, code):
     row = db.execute(
-        """SELECT r.*,s.bench,s.revision AS current_revision,s.canceled AS window_canceled,
+        """SELECT r.*,s.bench,s.revision AS current_revision,s.canceled AS window_canceled,s.selfcheck,
                   b.org AS bench_org,b.active AS bench_active,b.adapter,b.parallel,o.active AS bench_org_active,
                   p.org AS requester_org,p.fingerprint,p.active AS peer_active,u.active AS peer_org_active
            FROM requests r JOIN slots s ON s.code=r.slot JOIN benches b ON b.code=s.bench
@@ -121,5 +121,6 @@ def view(db, peer, now, raw, journal):
     votes = db.execute("SELECT kind,approved,note,at FROM reviews WHERE request=? ORDER BY kind", (row["code"],)).fetchall()
     charge, = db.execute("SELECT count(*) FROM jobs WHERE grant_code=?", (row["code"],)).fetchone()
     return {key: row[key] for key in keys} | {
-        "block": base_issue(row, now), "limits": json_value(row["limits"]), "reviews": [dict(vote) for vote in votes], "recorded_calls": charge,
+        "block": base_issue(row, now), "limits": json_value(row["limits"]), "selfcheck": gate.policy(row),
+        "reviews": [dict(vote) for vote in votes], "recorded_calls": charge,
     }

@@ -2,9 +2,9 @@
 
 import secrets
 
-from ..control import approvals, limits
+from ..control import approvals, gate, limits
 from ..values import digest, hexadecimal, ident, integer, json_bytes, json_value, object_value, refuse
-from . import models
+from . import clearance, models
 
 CLAIM_SECONDS = 15
 MAX_ATTEMPTS = 3
@@ -19,13 +19,13 @@ def row(db, number):
     return result
 
 
-def denied(grant, job, now):
+def denied(db, grant, job, now):
     scope = approvals.base_issue(grant, now)
     if scope:
         return scope
     if job["deadline"] <= now:
         return "job_deadline"
-    return None
+    return clearance.stale(db, job)
 
 
 def end_attempt(db, slot, now, outcome):
@@ -58,7 +58,7 @@ def reap(db, now, journal):
         code = slot["grant_code"]
         if code not in grants:
             grants[code] = approvals.request(db, code)
-        reason = denied(grants[code], slot, now)
+        reason = denied(db, grants[code], slot, now)
         if reason:
             state = "expired" if reason in {"job_deadline", "grant_time"} else "stopped"
             transition(db, journal, now, slot, state, reason)
@@ -84,7 +84,7 @@ def claim(db, now, raw, journal):
     if target is None:
         return {"claim": None}
     grant = approvals.request(db, target["grant_code"])
-    if denied(grant, target, now):
+    if denied(db, grant, target, now):
         refuse("integrity", "待运行工作不符合当前资格")
     args = json_value(target["args"])
     limits.authorize_args(target["operation"], json_value(grant["limits"]), args)
@@ -126,7 +126,7 @@ def complete(db, now, raw, journal):
     object_value(raw, ("job", "generation", "worker", "fence", "result"))
     slot = owned_fence(db, now, raw)
     grant = approvals.request(db, slot["grant_code"])
-    if denied(grant, slot, now):
+    if denied(db, grant, slot, now):
         refuse("claim_stale", "原授权在结果提交前停止")
     args = json_value(slot["args"])
     limits.authorize_args(slot["operation"], json_value(grant["limits"]), args)
@@ -138,6 +138,9 @@ def complete(db, now, raw, journal):
                   WHERE number=?""", (now, json_bytes(expected), slot["number"]))
     journal.record(db, now, slot["worker"], "job-done", str(slot["number"]),
                    {"generation": slot["attempts"], "result_hash": digest(expected), "grant": slot["grant_code"]})
+    policy = gate.policy(grant)
+    if gate.selfcheck(policy, slot["operation"]):
+        clearance.issue(db, now, journal, slot, policy)
     return {"job": slot["number"], "state": "done", "result_hash": digest(expected)}
 
 

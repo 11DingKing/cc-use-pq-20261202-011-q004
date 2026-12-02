@@ -8,7 +8,7 @@ import stat
 
 from .values import refuse, stamp
 
-SCHEMA_VERSION = 4601
+SCHEMA_VERSION = 4602
 SCHEMA = (
     """CREATE TABLE meta(name TEXT PRIMARY KEY, value INTEGER NOT NULL);
        INSERT INTO meta VALUES('clock',0);""",
@@ -28,12 +28,12 @@ SCHEMA = (
     """CREATE TABLE benches(
        code TEXT PRIMARY KEY, org TEXT NOT NULL REFERENCES orgs(code), adapter TEXT NOT NULL,
        title TEXT NOT NULL, parallel INTEGER NOT NULL, active INTEGER NOT NULL DEFAULT 1,
-       enrolled INTEGER NOT NULL, disabled INTEGER
+       enrolled INTEGER NOT NULL, disabled INTEGER, calibration INTEGER NOT NULL DEFAULT 1
     );""",
     """CREATE TABLE slots(
        code TEXT PRIMARY KEY, bench TEXT NOT NULL REFERENCES benches(code), starts INTEGER NOT NULL,
        ends INTEGER NOT NULL, operations BLOB NOT NULL, limits BLOB NOT NULL, quota INTEGER NOT NULL,
-       created INTEGER NOT NULL, canceled INTEGER, revision INTEGER NOT NULL DEFAULT 1
+       selfcheck BLOB, created INTEGER NOT NULL, canceled INTEGER, revision INTEGER NOT NULL DEFAULT 1
     );""",
     """CREATE TABLE requests(
        code TEXT PRIMARY KEY, peer TEXT NOT NULL REFERENCES peers(code),
@@ -59,7 +59,15 @@ SCHEMA = (
        args BLOB NOT NULL, args_hash TEXT NOT NULL, state TEXT NOT NULL,
        submitted INTEGER NOT NULL, deadline INTEGER NOT NULL, changed INTEGER NOT NULL,
        attempts INTEGER NOT NULL DEFAULT 0, worker TEXT, fence TEXT, claim_until INTEGER,
+       clearance TEXT REFERENCES clearances(code),
        result BLOB, failure TEXT, UNIQUE(peer,call)
+    );""",
+    """CREATE TABLE clearances(
+       code TEXT PRIMARY KEY, job INTEGER NOT NULL UNIQUE REFERENCES jobs(number),
+       peer TEXT NOT NULL REFERENCES peers(code), bench TEXT NOT NULL REFERENCES benches(code),
+       calibration INTEGER NOT NULL, grant_code TEXT NOT NULL REFERENCES requests(code),
+       operation TEXT NOT NULL, mode TEXT NOT NULL, opens BLOB NOT NULL, created INTEGER NOT NULL,
+       spent_job INTEGER REFERENCES jobs(number), spent INTEGER
     );""",
     """CREATE TABLE attempts(
        job INTEGER NOT NULL REFERENCES jobs(number), generation INTEGER NOT NULL, worker TEXT NOT NULL,
@@ -87,6 +95,8 @@ SCHEMA = (
        CREATE INDEX jobs_grant ON jobs(grant_code,number);
        CREATE INDEX jobs_work ON jobs(state,deadline,number);
        CREATE INDEX jobs_bench ON jobs(bench,state);
+       CREATE INDEX jobs_clearance ON jobs(clearance,number);
+       CREATE INDEX clearance_scope ON clearances(peer,bench,calibration);
        CREATE INDEX journal_subject ON journal(subject,ordinal);
        CREATE INDEX tickets_grant ON tickets(grant_code,issued);""",
     """CREATE TRIGGER journal_no_edit BEFORE UPDATE ON journal BEGIN

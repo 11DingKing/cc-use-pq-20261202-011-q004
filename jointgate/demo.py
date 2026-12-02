@@ -112,7 +112,7 @@ def deny(method, expected):
 
 
 def scenario(trial):
-    trial.window()
+    trial.window(selfcheck={"operation": "read-sensors", "mode": "reusable", "opens": ["compare-batch"]})
     trial.request()
     trial.call("keeper", "review-grant", {"grant":"trial-one", "approved":True, "note":"确认使用范围"})
     deny(trial.ticket, "grant_closed")
@@ -121,6 +121,11 @@ def scenario(trial):
     first = trial.reserve(capability, "bench-sample")
     repeated = trial.reserve(capability, "bench-sample")
     ensure(first["number"] == repeated["number"] and repeated["repeated"], "重复丢包消耗了新额度")
+    trial.request("trial-two", operation="compare-batch", purpose="核对合成批次差异")
+    trial.approve("trial-two")
+    second = trial.ticket("trial-two")
+    compare = {"baseline": "baseline", "trial": "trial-alpha", "metric": "weight", "tolerance": 6}
+    deny(lambda: trial.reserve(second, "gated-compare", compare), "clearance")
     early = trial.gateway.local("claim", {"worker": "early-worker"})["claim"]
     trial.clock.now += 16
     done = worker.once(trial.gateway, "rescue-worker")
@@ -129,6 +134,12 @@ def scenario(trial):
         "result": models.evaluate(early["adapter"], early["operation"], early["args"])
     }
     deny(lambda: trial.gateway.local("complete", old), "claim_stale")
+    gated = trial.reserve(second, "gated-compare", compare)
+    ensure(gated["clearance"] == "clr-" + str(first["number"]), "高级操作未绑定真实自检资格")
+    trial.gateway.local("recalibrate-bench", {"bench": "sample-one", "reason": "周期校准"})
+    state = trial.call("pilot", "job-state", {"job": gated["number"]})
+    ensure(state["failure"] == "calibration_changed", "重新校准未停止未领取的高级操作")
+    deny(lambda: trial.reserve(second, "gated-again", compare), "clearance")
     sample = trial.call("pilot", "job-result", {"job": first["number"]})["data"]["output"]["series"][0]
     ensure(sample["samples"] == [231,235,234], "合成联调返回了错误数据")
     stopped = trial.reserve(capability, "closing-sample")
@@ -138,7 +149,7 @@ def scenario(trial):
     final = trial.gateway.local("inspect", {})
     ensure(final["ok"], "账本独立检查失败")
     return {"mtls": True, "approval": True, "recovered": done["job"], "canceled": stopped["number"],
-            "counts": final["counts"], "snapshot": final["history"]["head"]}
+            "gated": gated["number"], "counts": final["counts"], "snapshot": final["history"]["head"]}
 
 
 def demo():

@@ -2,14 +2,15 @@
 
 from ..execution.models import supported
 from ..values import choice, ident, integer, json_bytes, json_value, object_value, refuse, unique
-from . import directory, limits
+from . import directory, gate, limits
 
 DAY = 86400
 
 
 def brief(row):
     return {key: row[key] for key in ("code", "bench", "starts", "ends", "quota", "revision", "canceled")} | {
-        "operations": json_value(row["operations"]), "limits": json_value(row["limits"])
+        "operations": json_value(row["operations"]), "limits": json_value(row["limits"]),
+        "selfcheck": gate.policy(row),
     }
 
 
@@ -29,7 +30,7 @@ def hosted(peer, target):
 
 
 def open_window(db, peer, now, raw, journal):
-    object_value(raw, ("window", "bench", "starts", "ends", "operations", "quota"), ("limits",))
+    object_value(raw, ("window", "bench", "starts", "ends", "operations", "quota"), ("limits", "selfcheck"))
     target = directory.bench(db, raw["bench"])
     hosted(peer, target)
     if not target["active"] or not target["org_active"]:
@@ -40,6 +41,7 @@ def open_window(db, peer, now, raw, journal):
     operations = unique(raw["operations"], lambda op: choice(op, supported(target["adapter"]), "联调操作"))
     quota = integer(raw["quota"], "单项申请额度", 1, 100)
     declared = limits.create(raw.get("limits", {}), operations)
+    selfcheck = gate.declare(raw["selfcheck"], operations) if "selfcheck" in raw else None
     conflicting = db.execute(
         "SELECT operations FROM slots WHERE bench=? AND canceled IS NULL AND starts<? AND ends>?",
         (target["code"], ends, starts),
@@ -47,12 +49,14 @@ def open_window(db, peer, now, raw, journal):
     if any(set(json_value(row["operations"])) & set(operations) for row in conflicting):
         refuse("overlap", "同一联调台的同一操作不能有重叠开放窗")
     stored = db.execute(
-        "INSERT OR IGNORE INTO slots(code,bench,starts,ends,operations,limits,quota,created) VALUES(?,?,?,?,?,?,?,?)",
-        (code, target["code"], starts, ends, json_bytes(operations), json_bytes(declared), quota, now),
+        "INSERT OR IGNORE INTO slots(code,bench,starts,ends,operations,limits,quota,selfcheck,created) VALUES(?,?,?,?,?,?,?,?,?)",
+        (code, target["code"], starts, ends, json_bytes(operations), json_bytes(declared),
+         quota, json_bytes(selfcheck) if selfcheck is not None else None, now),
     ).rowcount
     if not stored:
         refuse("exists", "开放窗标识已存在")
-    facts = {"bench": target["code"], "starts": starts, "ends": ends, "operations": operations, "quota": quota, "limits": declared}
+    facts = {"bench": target["code"], "starts": starts, "ends": ends, "operations": operations,
+             "quota": quota, "limits": declared, "selfcheck": selfcheck}
     journal.record(db, now, peer.code, "window-opened", code, facts)
     return {"window": code, "revision": 1} | facts
 

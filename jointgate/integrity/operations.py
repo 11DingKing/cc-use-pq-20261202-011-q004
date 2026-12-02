@@ -1,6 +1,6 @@
 """从持久启动、转移和结果证据独立回放每项操作。"""
 
-from ..control import limits
+from ..control import gate, limits
 from ..execution import lifecycle, models
 from ..values import digest, json_value
 from .authorities import exactly, issue
@@ -55,7 +55,8 @@ def replay(row, parts, attempts):
                 if facts["reason"] not in {"grant_time", "job_deadline"} or now < row["deadline"]:
                     return "expiration"
             elif target == "stopped":
-                if facts["reason"] not in {"grant_closed", "peer_closed", "bench_closed", "window_closed", "partner_canceled"}:
+                if facts["reason"] not in {"grant_closed", "peer_closed", "bench_closed", "window_closed",
+                                           "partner_canceled", "calibration_changed"}:
                     return "stop_reason"
                 expected_actor = row["peer"] if facts["reason"] == "partner_canceled" else "scheduler"
                 if item["actor"] != expected_actor:
@@ -86,7 +87,8 @@ def jobs(db, events):
     holding, totals = {}, {}
     for row in db.execute(
         """SELECT j.*,t.issued,t.until,t.peer AS ticket_peer,t.grant_code AS ticket_grant,
-                  r.quota,r.limits,r.operation AS grant_operation,s.bench AS grant_bench,b.parallel,b.adapter
+                  r.quota,r.limits,r.operation AS grant_operation,s.bench AS grant_bench,s.selfcheck,
+                  b.parallel,b.adapter
            FROM jobs j JOIN tickets t ON j.ticket=t.nonce JOIN requests r ON r.code=j.grant_code
            JOIN slots s ON s.code=r.slot JOIN benches b ON b.code=j.bench ORDER BY j.number"""
     ):
@@ -96,7 +98,7 @@ def jobs(db, events):
         arguments = json_value(row["args"])
         if not reserved or reserved["at"] != row["submitted"] or reserved["facts"] != {
             "grant": key, "ticket": row["ticket"], "args_hash": row["args_hash"],
-            "deadline": row["deadline"], "call": row["call"],
+            "deadline": row["deadline"], "call": row["call"], "clearance": row["clearance"],
         }:
             yield issue("job", label, "reservation")
         if (row["grant_code"], row["peer"], row["bench"], row["operation"]) != (
@@ -106,6 +108,22 @@ def jobs(db, events):
         if arguments != models.normalize(row["adapter"], row["operation"], arguments) or digest(arguments) != row["args_hash"]:
             yield issue("job", label, "input")
         limits.authorize_args(row["operation"], json_value(row["limits"]), arguments)
+        policy = gate.policy(row)
+        if gate.gates(policy, row["operation"]) != (row["clearance"] is not None):
+            yield issue("job", label, "clearance")
+        if row["clearance"] is not None:
+            earned = db.execute("SELECT * FROM clearances WHERE code=?", (row["clearance"],)).fetchone()
+            if (earned is None or earned["peer"] != row["peer"] or earned["bench"] != row["bench"]
+                    or row["operation"] not in json_value(earned["opens"])):
+                yield issue("job", label, "clearance_scope")
+            elif reserved is not None:
+                recalibrated = sum(1 for item in events.get(bench, {}).get("bench-recalibrated", ())
+                                   if item["ordinal"] < reserved["ordinal"])
+                if earned["calibration"] != 1 + recalibrated:
+                    yield issue("job", label, "clearance_calibration")
+                if (earned["mode"] == "single"
+                        and (earned["spent_job"], earned["spent"]) != (row["number"], row["submitted"])):
+                    yield issue("job", label, "clearance_spent")
         attempts = {attempt["generation"]: attempt for attempt in db.execute(
             "SELECT * FROM attempts WHERE job=? ORDER BY generation", (row["number"],)
         )}
@@ -127,6 +145,48 @@ def jobs(db, events):
         totals[key] = totals.get(key, 0) + 1
         if totals[key] > row["quota"]:
             yield issue("grant", key, "quota")
+
+
+def clearances(db, events):
+    for row in db.execute(
+        """SELECT c.*,j.state AS job_state,j.operation AS job_operation,j.peer AS job_peer,
+                  j.bench AS job_bench,j.changed AS job_changed,s.selfcheck
+           FROM clearances c JOIN jobs j ON j.number=c.job
+           JOIN requests r ON r.code=j.grant_code JOIN slots s ON s.code=r.slot ORDER BY c.code"""
+    ):
+        code = row["code"]
+        issued = exactly(events.get(code, {}), "clearance-issued", "scheduler")
+        opens = json_value(row["opens"])
+        facts = {"job": row["job"], "peer": row["peer"], "bench": row["bench"],
+                 "calibration": row["calibration"], "grant": row["grant_code"],
+                 "operation": row["operation"], "mode": row["mode"], "opens": opens}
+        if not issued or issued["at"] != row["created"] or issued["facts"] != facts:
+            yield issue("clearance", code, "issue")
+        policy = gate.policy(row)
+        origin = (row["job_state"] == "done" and row["job_changed"] == row["created"]
+                  and (row["job_operation"], row["job_peer"], row["job_bench"]) == (
+                      row["operation"], row["peer"], row["bench"])
+                  and policy is not None and gate.selfcheck(policy, row["operation"])
+                  and policy["mode"] == row["mode"] and policy["opens"] == opens)
+        if not origin or row["mode"] not in ("single", "reusable"):
+            yield issue("clearance", code, "origin")
+        if issued is not None:
+            recalibrated = sum(1 for item in events.get(row["bench"], {}).get("bench-recalibrated", ())
+                               if item["ordinal"] < issued["ordinal"])
+            if row["calibration"] != 1 + recalibrated:
+                yield issue("clearance", code, "calibration")
+        opened = db.execute("SELECT number,submitted FROM jobs WHERE clearance=? ORDER BY number",
+                            (code,)).fetchall()
+        if row["mode"] == "single":
+            if len(opened) > 1:
+                yield issue("clearance", code, "reuse")
+            if opened:
+                if (row["spent_job"], row["spent"]) != (opened[0]["number"], opened[0]["submitted"]):
+                    yield issue("clearance", code, "spent")
+            elif row["spent_job"] is not None or row["spent"] is not None:
+                yield issue("clearance", code, "spent")
+        elif row["spent_job"] is not None or row["spent"] is not None:
+            yield issue("clearance", code, "spent")
 
 
 def alerts(db, events):

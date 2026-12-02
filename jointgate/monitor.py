@@ -1,7 +1,7 @@
 """值班席查看哪些位置被占，哪些接力已经需要回收。"""
 
 from .control import approvals
-from .execution import broker, lifecycle
+from .execution import broker, clearance, lifecycle
 from .values import ident, integer, json_value, object_value
 
 
@@ -12,7 +12,7 @@ def queue_for(db, bench, at):
     until = []
     for one in candidates:
         grant = approvals.request(db, one["grant_code"])
-        if lifecycle.denied(grant, one, at):
+        if lifecycle.denied(db, grant, one, at):
             result["needs_sweep"] += 1
         elif one["claim_until"] is not None and one["claim_until"] <= at:
             result["needs_sweep"] += 1
@@ -77,6 +77,17 @@ def trace(db, raw):
     receipt = db.execute("SELECT nonce,issued,until,fingerprint FROM tickets WHERE nonce=?", (job["ticket"],)).fetchone()
     alerts = db.execute("SELECT ordinal,reason,opened,assigned,resolved FROM alerts WHERE job=? ORDER BY ordinal",
                         (job["number"],)).fetchall()
+    used = None
+    if job["clearance"] is not None:
+        found = db.execute("""SELECT c.*,b.calibration AS current_calibration FROM clearances c
+                              JOIN benches b ON b.code=c.bench WHERE c.code=?""",
+                           (job["clearance"],)).fetchone()
+        used = clearance.brief(found) if found is not None else None
+    earned = db.execute("""SELECT c.*,b.calibration AS current_calibration FROM clearances c
+                           JOIN benches b ON b.code=c.bench WHERE c.job=?""",
+                        (job["number"],)).fetchone()
     return {"job": broker.public(job), "input_hash": job["args_hash"], "ticket": dict(receipt),
             "attempts": [dict(row) for row in attempts], "alerts": [dict(row) for row in alerts],
+            "clearance": used,
+            "issued_clearance": clearance.brief(earned) if earned is not None else None,
             "events": [dict(row) | {"facts": json_value(row["facts"])} for row in operations]}

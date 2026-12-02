@@ -1,8 +1,8 @@
 """独立复查授权账本的权威来源和历史凭据。"""
 
-from ..control import directory, limits
+from ..control import directory, gate, limits
 from ..execution.models import supported
-from ..values import digest, json_value, matches, seal
+from ..values import Refusal, digest, json_value, matches, seal
 
 
 def exactly(events, kind, actor=None):
@@ -49,7 +49,9 @@ def windows(db, events):
         parts = events.get(code, {})
         operations = json_value(row["operations"])
         new = exactly(parts, "window-opened")
-        expected = {key: row[key] for key in ("bench", "starts", "ends", "quota")} | {"operations": operations, "limits": json_value(row["limits"])}
+        expected = {key: row[key] for key in ("bench", "starts", "ends", "quota")} | {
+            "operations": operations, "limits": json_value(row["limits"]), "selfcheck": gate.policy(row),
+        }
         if not new or new["at"] != row["created"] or new["facts"] != expected:
             yield issue("slot", code, "opening")
         actor = directory.actor_row(db, new["actor"]) if new else None
@@ -62,6 +64,8 @@ def windows(db, events):
             yield issue("slot", code, "operations")
         elif limits.create(json_value(row["limits"]), operations) != json_value(row["limits"]):
             yield issue("slot", code, "limits")
+        elif gate.policy(row) is not None and not valid_policy(gate.policy(row), operations):
+            yield issue("slot", code, "selfcheck")
         stop = exactly(parts, "window-canceled")
         if row["canceled"] is not None:
             if not stop or stop["at"] != row["canceled"] or stop["facts"].get("revision") != row["revision"]:
@@ -74,6 +78,28 @@ def windows(db, events):
                 if open_ranges.get(key, 0) > row["starts"]:
                     yield issue("slot", code, "overlap")
                 open_ranges[key] = max(open_ranges.get(key, 0), row["ends"])
+
+
+def valid_policy(policy, operations):
+    try:
+        return gate.declare(policy, operations) == policy
+    except Refusal:
+        return False
+
+
+def calibrations(db, events):
+    benches = {row["code"]: row for row in db.execute("SELECT * FROM benches ORDER BY code")}
+    for code, row in benches.items():
+        expected = 1
+        for item in events.get(code, {}).get("bench-recalibrated", ()):
+            expected += 1
+            if item["actor"] != "operator" or item["facts"].get("calibration") != expected:
+                yield issue("bench", code, "calibration")
+        if row["calibration"] != expected:
+            yield issue("bench", code, "calibration")
+    for subject, parts in events.items():
+        if "bench-recalibrated" in parts and subject not in benches:
+            yield issue("bench", subject, "missing_record")
 
 
 def grants(db, events):

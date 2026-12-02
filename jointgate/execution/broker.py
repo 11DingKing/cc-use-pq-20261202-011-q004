@@ -1,13 +1,14 @@
 """受权操作受理、额度扣除及结果披露。"""
 
-from ..control import approvals, directory, limits, tickets
+from ..control import approvals, directory, gate, limits, tickets
 from ..values import choice, cursor, digest, ident, json_bytes, json_value, object_value, refuse
-from . import lifecycle, models
+from . import clearance, lifecycle, models
 
 
 def public(row):
     return {name: row[name] for name in ("number", "call", "grant_code", "bench", "operation",
-                                        "state", "submitted", "deadline", "changed", "attempts", "failure")}
+                                        "state", "submitted", "deadline", "changed", "attempts",
+                                        "clearance", "failure")}
 
 
 def admission(db, peer, now, raw, journal):
@@ -22,6 +23,9 @@ def admission(db, peer, now, raw, journal):
         if (grant["code"], fingerprint) != (old["grant_code"], old["args_hash"]):
             refuse("call_conflict", "请求标识已绑定其他办理或输入")
         return public(old) | {"repeated": True}
+    earned = None
+    if gate.gates(gate.policy(grant), grant["operation"]):
+        earned = clearance.usable(db, peer, grant)
     charge, = db.execute("SELECT count(*) FROM jobs WHERE grant_code=?", (grant["code"],)).fetchone()
     if charge >= grant["quota"]:
         refuse("quota", "已用完该联调申请确认的额度")
@@ -31,14 +35,17 @@ def admission(db, peer, now, raw, journal):
         refuse("capacity", "联调台当前没有可预留位置")
     deadline = min(grant["ends"], signed["until"])
     insert = db.execute(
-        """INSERT INTO jobs(peer,call,grant_code,ticket,bench,operation,args,args_hash,state,submitted,deadline,changed)
-           VALUES(?,?,?,?,?,?,?,?,'reserved',?,?,?)""",
+        """INSERT INTO jobs(peer,call,grant_code,ticket,bench,operation,args,args_hash,clearance,state,submitted,deadline,changed)
+           VALUES(?,?,?,?,?,?,?,?,?,'reserved',?,?,?)""",
         (peer.code, call, grant["code"], signed["nonce"], grant["bench"], grant["operation"],
-         json_bytes(args), fingerprint, now, deadline, now),
+         json_bytes(args), fingerprint, earned["code"] if earned else None, now, deadline, now),
     )
+    if earned is not None:
+        clearance.spend(db, now, earned, insert.lastrowid)
     journal.record(db, now, peer.code, "job-reserved", str(insert.lastrowid),
                    {"grant": grant["code"], "ticket": signed["nonce"], "args_hash": fingerprint,
-                    "deadline": deadline, "call": call})
+                    "deadline": deadline, "call": call,
+                    "clearance": earned["code"] if earned else None})
     return public(lifecycle.row(db, insert.lastrowid)) | {"repeated": False}
 
 

@@ -117,7 +117,21 @@ def stop_bench(db, now, raw, journal):
     return {"bench": code, "changed": bool(count)}
 
 
+def recalibrate_bench(db, now, raw, journal):
+    object_value(raw, ("bench", "reason"))
+    row = bench(db, raw["bench"])
+    reason = human(raw["reason"], "校准说明")
+    if not row["active"] or not row["org_active"]:
+        refuse("closed", "资源方或联调台已停用")
+    calibration = row["calibration"] + 1
+    db.execute("UPDATE benches SET calibration=? WHERE code=?", (calibration, row["code"]))
+    journal.record(db, now, "operator", "bench-recalibrated", row["code"],
+                   {"calibration": calibration, "reason": reason})
+    return {"bench": row["code"], "calibration": calibration}
+
+
 ACTIONS = {
     "add-org": add_org, "add-peer": add_peer, "add-bench": add_bench,
     "stop-org": stop_org, "stop-peer": stop_peer, "stop-bench": stop_bench,
+    "recalibrate-bench": recalibrate_bench,
 }
